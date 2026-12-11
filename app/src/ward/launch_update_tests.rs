@@ -5,7 +5,7 @@ use anyhow::anyhow;
 use sha2::{Digest as _, Sha256};
 
 use super::*;
-use crate::ward::session_handoff::{self, Handoff, HandoffTab, HandoffWindow};
+use crate::ward::session_handoff::{self, AlreadyOpen, Handoff, HandoffTab, HandoffWindow, Reason};
 
 const SETUP: &str = "WarpOssSetup.exe";
 const CURRENT: &str = "v0.2026.11.13.08.43.oss_00";
@@ -77,6 +77,7 @@ struct Machine {
 fn tabs() -> Handoff {
     Handoff {
         version: 1,
+        reason: Reason::Update,
         written_at_ms: 1_000,
         from_version: Some(CURRENT.to_owned()),
         windows: vec![HandoffWindow {
@@ -87,12 +88,14 @@ fn tabs() -> Handoff {
                     cwd: Some(r"C:\work".to_owned()),
                     shell: Some("pwsh".to_owned()),
                     resume_command: None,
+                    pane_uuid: None,
                 },
                 HandoffTab {
                     title: None,
                     cwd: Some(r"C:\work\agent".to_owned()),
                     shell: Some("pwsh".to_owned()),
                     resume_command: Some("claude --resume 1234".to_owned()),
+                    pane_uuid: None,
                 },
             ],
         }],
@@ -458,8 +461,14 @@ fn update_and_restore_bring_back_the_same_tabs() {
     let restored = session_handoff::read(&handoff);
     assert_eq!(restored, Some(tabs()));
     assert_eq!(
-        session_handoff::plan(restored, 0, 2_000),
-        session_handoff::Plan::Open(tabs().windows)
+        session_handoff::plan(restored, &AlreadyOpen::default(), 2_000),
+        session_handoff::Plan::Open(
+            tabs()
+                .windows
+                .into_iter()
+                .filter_map(session_handoff::new_window)
+                .collect()
+        )
     );
     assert_eq!(fs::read(&machine.database).unwrap(), b"session database");
 }

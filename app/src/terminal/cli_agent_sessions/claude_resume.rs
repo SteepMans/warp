@@ -68,6 +68,46 @@ struct SessionRegistryEntry {
     cwd: Option<String>,
     #[serde(default)]
     kind: Option<String>,
+    /// When the process that wrote the entry started. On Windows a `FILETIME` (100 ns ticks
+    /// since 1601), written as a string; taken as any JSON value, so that another form does not
+    /// make the whole entry unreadable.
+    #[serde(default)]
+    proc_start: Option<serde_json::Value>,
+}
+
+/// `FILETIME` ticks from 1601-01-01 to the Unix epoch.
+const FILETIME_TICKS_TO_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+const FILETIME_TICKS_PER_SEC: u64 = 10_000_000;
+
+/// How far apart the start a registry entry records and the start the process table reports may
+/// be for one process: the process table has whole seconds.
+const START_TOLERANCE_SECS: u64 = 2;
+
+/// The Unix time in seconds of a Windows `procStart` (`FILETIME` ticks, as a string or a number).
+fn proc_start_unix_secs(proc_start: &serde_json::Value) -> Option<u64> {
+    let ticks = match proc_start {
+        serde_json::Value::String(ticks) => ticks.trim().parse::<u64>().ok()?,
+        serde_json::Value::Number(ticks) => ticks.as_u64()?,
+        _ => return None,
+    };
+    ticks
+        .checked_sub(FILETIME_TICKS_TO_UNIX_EPOCH)
+        .map(|since_epoch| since_epoch / FILETIME_TICKS_PER_SEC)
+}
+
+/// Whether the process that holds a registry entry's pid now is the one that wrote the entry.
+/// A pid is used again once its process is gone, and the registry keeps the files of processes
+/// that died with the machine, so a new process, even another Claude Code, may hold the pid of
+/// an old entry. Its start (`start_time_secs`, seconds since the Unix epoch, 0 when unknown)
+/// then differs from the one the entry recorded (`registered_start_secs`). Without either start
+/// it cannot be told, and the entry stands.
+fn is_registered_process(registered_start_secs: Option<u64>, start_time_secs: u64) -> bool {
+    match registered_start_secs {
+        Some(registered) if start_time_secs != 0 => {
+            registered.abs_diff(start_time_secs) <= START_TOLERANCE_SECS
+        }
+        _ => true,
+    }
 }
 
 fn sessions_registry_dir() -> Option<PathBuf> {
@@ -246,6 +286,62 @@ pub fn terminate_orphaned_sessions(resume_command: &str) {
 
 #[cfg(target_family = "wasm")]
 pub fn terminate_orphaned_sessions(_resume_command: &str) {}
+
+/// The Claude Code sessions a live Claude Code process holds, wherever it runs.
+#[cfg(not(target_family = "wasm"))]
+pub fn running_session_ids() -> std::collections::HashSet<String> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    let Some(entries) = sessions_registry_dir().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+        return Default::default();
+    };
+    let registered: Vec<(Pid, String, Option<u64>)> = entries
+        .flatten()
+        .filter_map(|entry| entry.path().file_stem()?.to_str()?.parse::<u32>().ok())
+        .filter_map(|pid| {
+            let entry = read_registry_entry(pid)?;
+            // `procStart` is a `FILETIME` on Windows; elsewhere its form is not known here.
+            let started = if cfg!(windows) {
+                entry.proc_start.as_ref().and_then(proc_start_unix_secs)
+            } else {
+                None
+            };
+            Some((Pid::from_u32(pid), entry.session_id, started))
+        })
+        .collect();
+    if registered.is_empty() {
+        return Default::default();
+    }
+    let pids: Vec<Pid> = registered.iter().map(|(pid, _, _)| *pid).collect();
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&pids),
+        true, /* remove_dead_processes */
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    registered
+        .into_iter()
+        .filter(|(pid, _, started)| {
+            system.process(*pid).is_some_and(|process| {
+                let argv: Vec<String> = process
+                    .cmd()
+                    .iter()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect();
+                // A stale registry file whose pid now belongs to another program, or to
+                // another Claude Code process.
+                claude_args_from_argv(&argv).is_some()
+                    && is_registered_process(*started, process.start_time())
+            })
+        })
+        .map(|(_, session_id, _)| session_id)
+        .collect()
+}
+
+#[cfg(target_family = "wasm")]
+pub fn running_session_ids() -> std::collections::HashSet<String> {
+    Default::default()
+}
 
 /// The session id is the last argument of a command built by [`build_resume_command`].
 pub(crate) fn session_id_from_resume_command(command: &str) -> Option<&str> {
