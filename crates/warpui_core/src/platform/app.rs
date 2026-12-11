@@ -51,6 +51,23 @@ pub struct AppCallbacks {
     pub on_cpu_awakened: Option<Box<dyn FnMut(&mut AppContext)>>,
     /// Callback to hook into a notification for when the cpu is about to go to sleep.
     pub on_cpu_will_sleep: Option<Box<dyn FnMut(&mut AppContext)>>,
+    /// Windows only: the user's session is ending. Called synchronously from the window
+    /// procedure, so whatever has to outlive the session must be done before it returns.
+    pub on_system_session_end: Option<Box<dyn FnMut(SystemSessionEnd, &mut AppContext)>>,
+}
+
+/// Windows ending the user's session (sign-out, restart, shutdown, an update restart), as the
+/// window procedure hears of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemSessionEnd {
+    /// Windows asks whether the session may end (`WM_QUERYENDSESSION`). The answer is always
+    /// yes. The other processes, the app's own children included, may still be running.
+    Query,
+    /// The session ends (`WM_ENDSESSION` with `TRUE`): the process can be killed as soon as the
+    /// callback returns.
+    Ending,
+    /// The end asked about before was called off (`WM_ENDSESSION` with `FALSE`).
+    Cancelled,
 }
 
 /// A helper structure to simplify and standardize the act of making calls from
@@ -283,6 +300,14 @@ impl AppCallbackDispatcher {
     pub fn cpu_will_sleep(&mut self) {
         if let Some(callback) = &mut self.callbacks.on_cpu_will_sleep {
             self.ui_app.update(|ctx| callback(ctx));
+        }
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn system_session_end(&mut self, event: SystemSessionEnd) {
+        log::info!("system session end: {event:?}");
+        if let Some(callback) = &mut self.callbacks.on_system_session_end {
+            self.ui_app.update(|ctx| callback(event, ctx));
         }
     }
 

@@ -247,6 +247,51 @@ pub fn terminate_orphaned_sessions(resume_command: &str) {
 #[cfg(target_family = "wasm")]
 pub fn terminate_orphaned_sessions(_resume_command: &str) {}
 
+/// The Claude Code sessions a live Claude Code process holds, wherever it runs.
+#[cfg(not(target_family = "wasm"))]
+pub fn running_session_ids() -> std::collections::HashSet<String> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    let Some(entries) = sessions_registry_dir().and_then(|dir| std::fs::read_dir(dir).ok()) else {
+        return Default::default();
+    };
+    let registered: Vec<(Pid, String)> = entries
+        .flatten()
+        .filter_map(|entry| entry.path().file_stem()?.to_str()?.parse::<u32>().ok())
+        .filter_map(|pid| Some((Pid::from_u32(pid), read_registry_entry(pid)?.session_id)))
+        .collect();
+    if registered.is_empty() {
+        return Default::default();
+    }
+    let pids: Vec<Pid> = registered.iter().map(|(pid, _)| *pid).collect();
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&pids),
+        true, /* remove_dead_processes */
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    registered
+        .into_iter()
+        .filter(|(pid, _)| {
+            system.process(*pid).is_some_and(|process| {
+                let argv: Vec<String> = process
+                    .cmd()
+                    .iter()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect();
+                // A stale registry file whose pid now belongs to another program.
+                claude_args_from_argv(&argv).is_some()
+            })
+        })
+        .map(|(_, session_id)| session_id)
+        .collect()
+}
+
+#[cfg(target_family = "wasm")]
+pub fn running_session_ids() -> std::collections::HashSet<String> {
+    Default::default()
+}
+
 /// The session id is the last argument of a command built by [`build_resume_command`].
 pub(crate) fn session_id_from_resume_command(command: &str) -> Option<&str> {
     let id = command.rsplit(' ').next()?.trim_matches('\'');

@@ -27,7 +27,9 @@ use super::CustomEvent;
 use super::app::ClipboardEvent;
 use super::window::DEFAULT_TITLEBAR_HEIGHT;
 #[cfg(windows)]
-use super::windows::{WindowsNetworkConnectionPoint, add_network_connection_listener};
+use super::windows::{
+    SessionEndListener, WindowsNetworkConnectionPoint, add_network_connection_listener,
+};
 use crate::Event::{ClearMarkedText, SetMarkedText, TypedCharacters};
 use crate::actions::StandardAction;
 use crate::r#async::Timer;
@@ -245,6 +247,8 @@ struct State {
 
     #[cfg(windows)]
     network_connection_listener: Option<WindowsNetworkConnectionPoint>,
+    #[cfg(windows)]
+    session_end_listener: Option<SessionEndListener>,
 }
 
 /// This enum holds the state needed to convert multiple emitted
@@ -489,6 +493,10 @@ fn convert_touch_cancelled(
 pub(super) struct EventLoop {
     ui_app: crate::App,
     callbacks: AppCallbackDispatcher,
+    /// The session end callback, split off for the window that listens for it; it is handed
+    /// over once the app is initialized.
+    #[cfg(windows)]
+    session_end_callbacks: Option<AppCallbackDispatcher>,
     init_fn: Option<platform::app::AppInitCallbackFn>,
     window_class: Option<String>,
     state: State,
@@ -516,14 +524,26 @@ pub(super) struct EventLoop {
 impl EventLoop {
     pub fn new(
         ui_app: crate::App,
-        callbacks: platform::AppCallbacks,
+        #[cfg_attr(not(windows), allow(unused_mut))] mut callbacks: platform::AppCallbacks,
         init_fn: impl FnOnce(&mut AppContext, LocalBoxFuture<'static, crate::App>) + 'static,
         window_class: Option<String>,
         proxy: EventLoopProxy<CustomEvent>,
     ) -> Self {
+        #[cfg(windows)]
+        let session_end_callbacks = callbacks.on_system_session_end.take().map(|callback| {
+            AppCallbackDispatcher::new(
+                platform::AppCallbacks {
+                    on_system_session_end: Some(callback),
+                    ..Default::default()
+                },
+                ui_app.clone(),
+            )
+        });
         Self {
             ui_app: ui_app.clone(),
             callbacks: AppCallbackDispatcher::new(callbacks, ui_app),
+            #[cfg(windows)]
+            session_end_callbacks,
             init_fn: Some(Box::new(init_fn)),
             window_class,
             state: Default::default(),
@@ -586,6 +606,19 @@ impl EventLoop {
                     }
                     Err(e) => {
                         log::warn!("Creating a network connection listener failed: {e:?}");
+                    }
+                }
+
+                // Only now: the app must be initialized before the end of the session reaches it.
+                #[cfg(windows)]
+                if let Some(callbacks) = self.session_end_callbacks.take() {
+                    match super::windows::listen_for_session_end(callbacks, self.proxy.clone()) {
+                        Ok(listener) => self.state.session_end_listener = Some(listener),
+                        Err(err) => {
+                            log::warn!(
+                                "Listening for the end of the Windows session failed: {err:?}"
+                            );
+                        }
                     }
                 }
 
@@ -757,6 +790,10 @@ impl EventLoop {
                 self.prepare_for_sleep_on_linux(window_target);
 
                 self.callbacks.cpu_will_sleep();
+            }
+            #[cfg(windows)]
+            Event::UserEvent(CustomEvent::SystemSessionEnd(event)) => {
+                super::windows::deliver_postponed_session_end(event);
             }
             Event::UserEvent(CustomEvent::ResumedFromSleep) => {
                 #[cfg(any(target_os = "linux", target_os = "freebsd"))]

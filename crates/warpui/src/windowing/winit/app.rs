@@ -101,6 +101,10 @@ pub enum CustomEvent {
     MomentumScroll {
         window_id: winit::window::WindowId,
     },
+    /// Windows ended the session while the app was busy; delivered once it is back in the
+    /// event loop.
+    #[cfg(windows)]
+    SystemSessionEnd(platform::app::SystemSessionEnd),
 }
 
 #[derive(Debug)]

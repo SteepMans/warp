@@ -1904,6 +1904,7 @@ pub(crate) fn initialize_app(
         // Before the worker starts: "Take tasks" comes back on after an automatic update.
         ward::auto_install::restore_task_pause(ctx);
         ward::agents::init(ctx);
+        ward::session_end::init(ctx);
     }
 
     ctx.set_fallback_font_source_provider(|url| ::asset_cache::url_source(url));
@@ -2754,6 +2755,8 @@ pub(crate) fn app_callbacks(
                 system.dispatch_cpu_will_sleep(ctx);
             });
         })),
+        // Ward saves the tabs while Windows ends the session, before their shells die.
+        on_system_session_end: ward::session_end::callback(),
         on_resigned_active: Some(Box::new(move |ctx| {
             let active_window_id = ctx.windows().active_window();
             let update_quake_mode_arg = UpdateQuakeModeEventArg { active_window_id };
@@ -3212,13 +3215,16 @@ fn launch(ctx: &mut warpui::AppContext, app_state: Option<AppState>, launch_mode
                 .iter()
                 .any(is_cloud_agent_web_home_launch_url);
             let app_state = if should_skip_restore { None } else { app_state };
+            let restored_agent_sessions =
+                ward::session_handoff::restored_agent_sessions(app_state.as_ref(), ctx);
             // Attempt to restore windows from the persisted application state.
             let arg = OpenFromRestoredArg { app_state };
             ctx.dispatch_global_action("root_view:open_from_restored", &arg);
 
             // Reopens the tabs Ward saved before relaunching for an update, unless session
-            // restoration above already brought the windows back.
-            ward::session_handoff::restore_after_update(ctx);
+            // restoration above already brought the windows back, and the tabs saved when
+            // Windows ended the session that it did not bring back.
+            ward::session_handoff::restore(restored_agent_sessions, ctx);
 
             // Process any URLs that were provided on the command line (which may be
             // file:// URLs or ones using our custom URL scheme).

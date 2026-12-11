@@ -131,6 +131,12 @@ fn toggle_focus_reporting(_: &(), ctx: &mut AppContext) {
 }
 
 fn save_app(_: &(), ctx: &mut AppContext) {
+    // Ward: Windows is ending the session. The tabs that close now are closed by their dying
+    // shells, not by the user, and saving them away would lose them for the next start.
+    if crate::ward::session_end::is_frozen() {
+        return;
+    }
+
     // Ward learns and applies project groups on every save, whether or not sessions are restored.
     if !CrossWindowTabDrag::as_ref(ctx).is_active() {
         super::view::ward_workspace::ward_sync_project_groups_in_all_windows(ctx);

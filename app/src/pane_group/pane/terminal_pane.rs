@@ -216,7 +216,11 @@ impl TerminalPane {
 
     /// Instructs the SQLite thread to delete blocks for this session.
     pub(in crate::pane_group) fn delete_blocks(&self, ctx: &AppContext) {
-        if !AppExecutionMode::as_ref(ctx).can_save_session() {
+        // Ward: a pane closed while Windows ends the session comes back at the next start, with
+        // its history.
+        if !AppExecutionMode::as_ref(ctx).can_save_session()
+            || crate::ward::session_end::is_frozen()
+        {
             return;
         }
 
