@@ -16,7 +16,8 @@
 //!   an update relaunch;
 //! - an end that is called off thaws all of it and drops the handoff. Windows does not always
 //!   say so, so a freeze that sees neither the end nor a shutdown in progress for
-//!   [`STALE_AFTER`] thaws by itself.
+//!   [`STALE_AFTER`] thaws by itself, and so does one Ward outlives by [`ALIVE_AFTER_END`] after
+//!   Windows said the session ends, with no shutdown in progress.
 //!
 //! A shutdown in progress (`SM_SHUTTINGDOWN`) also freezes saving, should the messages come late
 //! or not at all.
@@ -25,7 +26,7 @@
 //! holds ([`SystemSessionEnd::CloseApp`]). That is not the end of the session: the shells live on,
 //! and Ward does not freeze.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use warpui::r#async::Timer;
@@ -36,12 +37,18 @@ use crate::ward::session_handoff;
 
 /// Unix time in milliseconds of the freeze; 0 while Ward runs as usual.
 static FROZEN_AT_MS: AtomicU64 = AtomicU64::new(0);
-/// Windows said the session ends: the process may go any moment, and nothing thaws any more.
-static ENDING: AtomicBool = AtomicBool::new(false);
+/// Unix time in milliseconds of the first word from Windows that the session ends; 0 before
+/// it. The process may go any moment after it.
+static ENDED_AT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// A freeze that saw neither the end of the session nor a shutdown in progress for this long
 /// belongs to an end that was called off without word.
 const STALE_AFTER: Duration = Duration::from_secs(2 * 60);
+
+/// Windows ends the processes within seconds of saying the session ends. Ward still running
+/// this long after it, with no shutdown in progress, was not ended, and a freeze kept for it
+/// would stop saving the session and keep the agents worker suspended until Ward quits.
+const ALIVE_AFTER_END: Duration = Duration::from_secs(5 * 60);
 
 /// How often a freeze checks whether it went stale.
 const STALE_CHECK_EVERY: Duration = Duration::from_secs(15);
@@ -128,9 +135,24 @@ fn steps(event: SystemSessionEnd, frozen: bool, ending: bool) -> Steps {
     }
 }
 
-/// Whether a freeze belongs to an end that was called off without Windows saying so.
-fn is_stale(frozen_for: Duration, ending: bool, shutting_down: bool) -> bool {
-    !ending && !shutting_down && frozen_for >= STALE_AFTER
+/// Whether a freeze outlived the end it was for: one frozen for `frozen_for` that heard
+/// `ended_for` ago that the session ends, if it did. Never while Windows is shutting down.
+fn is_stale(frozen_for: Duration, ended_for: Option<Duration>, shutting_down: bool) -> bool {
+    if shutting_down {
+        return false;
+    }
+    match ended_for {
+        Some(ended_for) => ended_for >= ALIVE_AFTER_END,
+        None => frozen_for >= STALE_AFTER,
+    }
+}
+
+/// How long ago Windows said the session ends, if it did.
+fn ended_for(now_ms: u64) -> Option<Duration> {
+    match ENDED_AT_MS.load(Ordering::SeqCst) {
+        0 => None,
+        ended_at => Some(Duration::from_millis(now_ms.saturating_sub(ended_at))),
+    }
 }
 
 fn on_system_session_end(event: SystemSessionEnd, ctx: &mut AppContext) {
@@ -140,13 +162,15 @@ fn on_system_session_end(event: SystemSessionEnd, ctx: &mut AppContext) {
     let steps = steps(
         event,
         FROZEN_AT_MS.load(Ordering::SeqCst) != 0,
-        ENDING.load(Ordering::SeqCst),
+        ENDED_AT_MS.load(Ordering::SeqCst) != 0,
     );
     if steps.freeze {
         freeze(ctx);
     }
     if event == SystemSessionEnd::Ending {
-        ENDING.store(true, Ordering::SeqCst);
+        // The first word counts: a repeated one does not put the safety net off.
+        let _ =
+            ENDED_AT_MS.compare_exchange(0, now_ms().max(1), Ordering::SeqCst, Ordering::SeqCst);
     }
     if steps.report_agents {
         crate::ward::agents::on_will_terminate(ctx);
@@ -167,7 +191,7 @@ fn freeze(ctx: &mut AppContext) {
 
 fn thaw(ctx: &mut AppContext) {
     FROZEN_AT_MS.store(0, Ordering::SeqCst);
-    ENDING.store(false, Ordering::SeqCst);
+    ENDED_AT_MS.store(0, Ordering::SeqCst);
     session_handoff::drop_shutdown_handoff();
     crate::ward::agents::suspend(false, ctx);
     log::info!("Ward: the end of the Windows session was called off; the session is saved again");
@@ -185,17 +209,22 @@ fn schedule_stale_check(frozen_at: u64, ctx: &mut ModelContext<SessionEndModel>)
             if FROZEN_AT_MS.load(Ordering::SeqCst) != frozen_at {
                 return;
             }
-            let frozen_for = Duration::from_millis(now_ms().saturating_sub(frozen_at));
-            if is_stale(
-                frozen_for,
-                ENDING.load(Ordering::SeqCst),
-                system_is_shutting_down(),
-            ) {
-                log::info!("Ward: Windows asked to end the session but never did");
-                thaw(ctx);
-            } else {
+            let now = now_ms();
+            let frozen_for = Duration::from_millis(now.saturating_sub(frozen_at));
+            let ended_for = ended_for(now);
+            if !is_stale(frozen_for, ended_for, system_is_shutting_down()) {
                 schedule_stale_check(frozen_at, ctx);
+                return;
             }
+            match ended_for {
+                Some(ended_for) => log::warn!(
+                    "Ward: Windows said the session ends, yet Ward still runs {}s later with no \
+                     shutdown in progress; thawing",
+                    ended_for.as_secs()
+                ),
+                None => log::info!("Ward: Windows asked to end the session but never did"),
+            }
+            thaw(ctx);
         },
     );
 }

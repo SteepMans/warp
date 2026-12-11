@@ -73,13 +73,25 @@ fn restart_manager_closing_ward_leaves_the_session_alone() {
 
 #[test]
 fn a_freeze_goes_stale_only_without_an_end_in_sight() {
+    assert!(!is_stale(STALE_AFTER - Duration::from_secs(1), None, false));
+    assert!(is_stale(STALE_AFTER, None, false));
+    // Windows still shutting down: the process is on its way out.
+    assert!(!is_stale(STALE_AFTER * 10, None, true));
+}
+
+#[test]
+fn an_announced_end_holds_the_freeze_only_while_it_may_still_come() {
+    let frozen_for = ALIVE_AFTER_END * 2;
+    // Windows ends the processes within seconds; the freeze holds well past the usual two
+    // minutes once the end was announced.
+    assert!(!is_stale(frozen_for, Some(STALE_AFTER), false));
     assert!(!is_stale(
-        STALE_AFTER - Duration::from_secs(1),
-        false,
+        frozen_for,
+        Some(ALIVE_AFTER_END - Duration::from_secs(1)),
         false
     ));
-    assert!(is_stale(STALE_AFTER, false, false));
-    // Windows still shutting down, or the end already announced: the process is on its way out.
-    assert!(!is_stale(STALE_AFTER * 10, false, true));
-    assert!(!is_stale(STALE_AFTER * 10, true, false));
+    // Ward outlived the announced end: it thaws rather than stay frozen until it quits.
+    assert!(is_stale(frozen_for, Some(ALIVE_AFTER_END), false));
+    // Not while Windows is still shutting down.
+    assert!(!is_stale(frozen_for, Some(ALIVE_AFTER_END * 10), true));
 }
