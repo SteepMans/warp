@@ -20,6 +20,10 @@
 //!
 //! A shutdown in progress (`SM_SHUTTINGDOWN`) also freezes saving, should the messages come late
 //! or not at all.
+//!
+//! Restart Manager sends the same messages to close Ward for an installer that needs a file Ward
+//! holds ([`SystemSessionEnd::CloseApp`]). That is not the end of the session: the shells live on,
+//! and Ward does not freeze.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -118,6 +122,9 @@ fn steps(event: SystemSessionEnd, frozen: bool, ending: bool) -> Steps {
             thaw: frozen,
             ..Default::default()
         },
+        // Restart Manager closes Ward for an installer: nothing of the session is at stake, and
+        // a freeze would outlive the request whenever Ward stays open.
+        SystemSessionEnd::CloseApp => Steps::default(),
     }
 }
 

@@ -13,8 +13,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::SetProcessShutdownParameters;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, RegisterClassW, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW,
-    WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, ENDSESSION_CLOSEAPP, RegisterClassW, WM_ENDSESSION,
+    WM_QUERYENDSESSION, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{PCWSTR, w};
 use winit::event_loop::EventLoopProxy;
@@ -90,22 +90,28 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match message {
-        WM_QUERYENDSESSION => {
-            deliver(SystemSessionEnd::Query);
-            // The app never holds the session up.
-            LRESULT(1)
-        }
-        WM_ENDSESSION => {
-            deliver(if wparam.0 != 0 {
-                SystemSessionEnd::Ending
-            } else {
-                SystemSessionEnd::Cancelled
-            });
-            LRESULT(0)
-        }
+    let Some(event) = session_end_of(message, wparam, lparam) else {
         // SAFETY: the arguments are the ones Windows passed in.
-        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+    };
+    deliver(event);
+    // The app never holds the session up, nor Restart Manager: yes to the question, and
+    // `WM_ENDSESSION` is answered with 0.
+    LRESULT((message == WM_QUERYENDSESSION).into())
+}
+
+/// What a message of the window procedure says about the end of the session; `None` for any
+/// other message. Restart Manager sends the same two messages to close the app, with
+/// `ENDSESSION_CLOSEAPP` in `lparam`; the session goes on then.
+fn session_end_of(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<SystemSessionEnd> {
+    // The flags are the low 32 bits.
+    let close_app = (lparam.0 as u32) & ENDSESSION_CLOSEAPP != 0;
+    match message {
+        WM_QUERYENDSESSION | WM_ENDSESSION if close_app => Some(SystemSessionEnd::CloseApp),
+        WM_QUERYENDSESSION => Some(SystemSessionEnd::Query),
+        WM_ENDSESSION if wparam.0 != 0 => Some(SystemSessionEnd::Ending),
+        WM_ENDSESSION => Some(SystemSessionEnd::Cancelled),
+        _ => None,
     }
 }
 
@@ -156,3 +162,7 @@ pub fn deliver_postponed_session_end(event: SystemSessionEnd) {
         }
     });
 }
+
+#[cfg(test)]
+#[path = "session_end_tests.rs"]
+mod tests;

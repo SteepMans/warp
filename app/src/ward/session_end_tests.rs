@@ -62,6 +62,16 @@ fn a_called_off_end_thaws() {
 }
 
 #[test]
+fn restart_manager_closing_ward_leaves_the_session_alone() {
+    for (frozen, ending) in [(false, false), (true, false), (true, true)] {
+        assert_eq!(
+            steps(SystemSessionEnd::CloseApp, frozen, ending),
+            Steps::default()
+        );
+    }
+}
+
+#[test]
 fn a_freeze_goes_stale_only_without_an_end_in_sight() {
     assert!(!is_stale(
         STALE_AFTER - Duration::from_secs(1),

@@ -68,6 +68,10 @@ pub enum SystemSessionEnd {
     Ending,
     /// The end asked about before was called off (`WM_ENDSESSION` with `FALSE`).
     Cancelled,
+    /// Not an end of the session: Restart Manager asks the app to close (either message with
+    /// `ENDSESSION_CLOSEAPP`), for an installer that has to replace a file the app holds. The
+    /// session goes on, and so does the app unless Restart Manager kills it.
+    CloseApp,
 }
 
 /// A helper structure to simplify and standardize the act of making calls from
