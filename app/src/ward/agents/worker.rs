@@ -40,6 +40,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -916,6 +917,9 @@ pub struct Worker {
     /// the settings as they are by then.
     beat_requests: async_channel::Sender<()>,
     beat_requested: async_channel::Receiver<()>,
+    /// Windows is ending the session: the sessions are left as they are, see
+    /// [`Worker::set_suspended`].
+    suspended: AtomicBool,
 }
 
 fn now_ms() -> i64 {
@@ -955,7 +959,21 @@ impl Worker {
             register_lock: futures::lock::Mutex::new(()),
             beat_requests,
             beat_requested,
+            suspended: AtomicBool::new(false),
         })
+    }
+
+    /// Stops moving the sessions on, or lets them go on again. While Windows ends the session
+    /// the agents die with it; a session ended for that, its state file removed and its failure
+    /// reported, would not be picked up by the next start, which an update relaunch does. The
+    /// sessions loop then leaves every session as it is: no step, no status, no state file
+    /// written or removed.
+    pub fn set_suspended(&self, suspended: bool) {
+        self.suspended.store(suspended, Ordering::SeqCst);
+    }
+
+    fn is_suspended(&self) -> bool {
+        self.suspended.load(Ordering::SeqCst)
     }
 
     /// Sends a heartbeat now instead of at the end of the interval: "Take tasks" was turned off
@@ -2172,7 +2190,15 @@ impl Worker {
                 .as_ref()
                 .map(|config| config.root.clone());
             for session in &mut sessions {
+                // Checked again after the step, which may have waited while the session of
+                // Windows began to end.
+                if self.is_suspended() {
+                    continue;
+                }
                 self.advance(session).await;
+                if self.is_suspended() {
+                    continue;
+                }
                 self.show_session(session).await;
                 self.stream_session(session).await;
                 if let Some(pane) = &session.pane_uuid {

@@ -10,7 +10,10 @@
 //! - the tabs and the commands that resume their agents go into the handoff file
 //!   ([`session_handoff::save_for_shutdown`]) while the shells still run;
 //! - Ward freezes ([`is_frozen`]): the session in `warp.sqlite` is not saved again, the block
-//!   history of closed panes is not deleted, and the handoff is not replaced;
+//!   history of closed panes is not deleted, the handoff is not replaced, and the agents worker
+//!   leaves its sessions as they are instead of ending them for their agents dying;
+//! - when the session does end, the worker saves its sessions and reports them as it does before
+//!   an update relaunch;
 //! - an end that is called off thaws all of it and drops the handoff. Windows does not always
 //!   say so, so a freeze that sees neither the end nor a shutdown in progress for
 //!   [`STALE_AFTER`] thaws by itself.
@@ -93,11 +96,13 @@ fn now_ms() -> u64 {
 struct Steps {
     /// Save the tabs to the handoff and freeze.
     freeze: bool,
+    /// Save the agents worker's sessions and report them, as before an update relaunch.
+    report_agents: bool,
     /// Thaw and drop the handoff of this end.
     thaw: bool,
 }
 
-fn steps(event: SystemSessionEnd, frozen: bool) -> Steps {
+fn steps(event: SystemSessionEnd, frozen: bool, ending: bool) -> Steps {
     match event {
         SystemSessionEnd::Query => Steps {
             freeze: !frozen,
@@ -106,7 +111,8 @@ fn steps(event: SystemSessionEnd, frozen: bool) -> Steps {
         // A forced end may come without the question; it then does what the question would.
         SystemSessionEnd::Ending => Steps {
             freeze: !frozen,
-            ..Default::default()
+            report_agents: !ending,
+            thaw: false,
         },
         SystemSessionEnd::Cancelled => Steps {
             thaw: frozen,
@@ -124,12 +130,19 @@ fn on_system_session_end(event: SystemSessionEnd, ctx: &mut AppContext) {
     if !ctx.has_singleton_model::<SessionEndModel>() {
         return;
     }
-    let steps = steps(event, FROZEN_AT_MS.load(Ordering::SeqCst) != 0);
+    let steps = steps(
+        event,
+        FROZEN_AT_MS.load(Ordering::SeqCst) != 0,
+        ENDING.load(Ordering::SeqCst),
+    );
     if steps.freeze {
         freeze(ctx);
     }
     if event == SystemSessionEnd::Ending {
         ENDING.store(true, Ordering::SeqCst);
+    }
+    if steps.report_agents {
+        crate::ward::agents::on_will_terminate(ctx);
     }
     if steps.thaw {
         thaw(ctx);
@@ -140,6 +153,7 @@ fn freeze(ctx: &mut AppContext) {
     session_handoff::save_for_shutdown(ctx);
     let frozen_at = now_ms().max(1);
     FROZEN_AT_MS.store(frozen_at, Ordering::SeqCst);
+    crate::ward::agents::suspend(true, ctx);
     log::info!("Ward: Windows is ending the session; the session on disk is frozen");
     SessionEndModel::handle(ctx).update(ctx, |_, ctx| schedule_stale_check(frozen_at, ctx));
 }
@@ -148,6 +162,7 @@ fn thaw(ctx: &mut AppContext) {
     FROZEN_AT_MS.store(0, Ordering::SeqCst);
     ENDING.store(false, Ordering::SeqCst);
     session_handoff::drop_shutdown_handoff();
+    crate::ward::agents::suspend(false, ctx);
     log::info!("Ward: the end of the Windows session was called off; the session is saved again");
     // Whatever changed while the session was frozen.
     ctx.dispatch_global_action("workspace:save_app", &());

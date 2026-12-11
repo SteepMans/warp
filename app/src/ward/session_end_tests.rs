@@ -3,37 +3,62 @@ use super::*;
 #[test]
 fn the_question_saves_the_tabs_and_freezes_once() {
     assert_eq!(
-        steps(SystemSessionEnd::Query, false),
+        steps(SystemSessionEnd::Query, false, false),
         Steps {
             freeze: true,
             ..Default::default()
         }
     );
-    assert_eq!(steps(SystemSessionEnd::Query, true), Steps::default());
+    assert_eq!(
+        steps(SystemSessionEnd::Query, true, false),
+        Steps::default()
+    );
+}
+
+#[test]
+fn the_end_reports_the_agents_and_keeps_the_freeze() {
+    assert_eq!(
+        steps(SystemSessionEnd::Ending, true, false),
+        Steps {
+            report_agents: true,
+            ..Default::default()
+        }
+    );
 }
 
 #[test]
 fn an_end_without_the_question_does_what_the_question_would() {
     assert_eq!(
-        steps(SystemSessionEnd::Ending, false),
+        steps(SystemSessionEnd::Ending, false, false),
         Steps {
             freeze: true,
-            ..Default::default()
+            report_agents: true,
+            thaw: false,
         }
     );
-    assert_eq!(steps(SystemSessionEnd::Ending, true), Steps::default());
+}
+
+#[test]
+fn the_agents_are_reported_once() {
+    assert_eq!(
+        steps(SystemSessionEnd::Ending, true, true),
+        Steps::default()
+    );
 }
 
 #[test]
 fn a_called_off_end_thaws() {
     assert_eq!(
-        steps(SystemSessionEnd::Cancelled, true),
+        steps(SystemSessionEnd::Cancelled, true, false),
         Steps {
             thaw: true,
             ..Default::default()
         }
     );
-    assert_eq!(steps(SystemSessionEnd::Cancelled, false), Steps::default());
+    assert_eq!(
+        steps(SystemSessionEnd::Cancelled, false, false),
+        Steps::default()
+    );
 }
 
 #[test]

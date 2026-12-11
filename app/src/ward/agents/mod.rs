@@ -1113,6 +1113,14 @@ pub fn init(ctx: &mut AppContext) {
 /// How long quitting waits for the last statuses.
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Leaves the worker's sessions as they are while Windows ends the session, or lets them go on.
+/// See [`worker::Worker::set_suspended`].
+pub fn suspend(suspended: bool, app: &AppContext) {
+    if let Some(worker) = model(app).and_then(|model| model.worker.as_ref()) {
+        worker.set_suspended(suspended);
+    }
+}
+
 /// Saves the state of the sessions still going, so the next start of Ward picks them up, and
 /// tells the service they are not over. See [`worker::Worker::shutdown_report`].
 pub fn on_will_terminate(app: &mut AppContext) {
